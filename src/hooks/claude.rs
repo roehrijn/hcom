@@ -582,9 +582,28 @@ fn route_subagent_actor_hook(
         return subagent_stop(db, session_id, &payload.raw);
     }
 
+    // SubagentStop tears the row down when a turn ends, and a SendMessage
+    // resume fires no SubagentStart, so a resumed child's first PreToolUse
+    // finds no row. Claude's agent_id proves this is a live child of the
+    // root, so reattach it exactly as SubagentStart would.
+    let existing = db.get_instance_by_agent_id(agent_id);
+    let existing = if hook_type == HOOK_PRE && matches!(existing, Ok(None)) {
+        let agent_type = payload
+            .raw
+            .get("agent_type")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("task");
+        Ok(ensure_subagent_row(
+            db, root_name, session_id, agent_id, agent_type,
+        ))
+    } else {
+        existing
+    };
+
     // Every other subagent hook requires a known actor row. A missing row is
     // not proof that the hook belongs to the root, so fail closed.
-    let Ok(Some(subagent_instance)) = db.get_instance_by_agent_id(agent_id) else {
+    let Ok(Some(subagent_instance)) = existing else {
         timing.result = Some("unknown_subagent_actor");
         // Without a capability the CLI would fall back to the shared process
         // binding and act as the root.
@@ -6001,7 +6020,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_unknown_child_hcom_is_denied_instead_of_acting_as_root() {
+    fn test_rowless_child_pretooluse_reattaches_to_root_instead_of_denying() {
         crate::config::Config::init();
         let (_dir, _guard, db) = make_isolated_test_db();
         db.conn()
@@ -6015,15 +6034,52 @@ mod tests {
 
         let raw = serde_json::json!({
             "session_id": "sess-1",
-            "agent_id": "never-started",
+            "agent_id": "resumed-after-stop",
             "tool_name": "Bash",
             "tool_use_id": "tool-hcom",
             "tool_input": {"command": "hcom send @luna -- hi"},
         });
         let mut payload = HookPayload::from_claude(raw);
-        let (_, stdout, _, _) = route_claude_hook(&db, &make_ctx(), HOOK_PRE, &mut payload);
-        let output: Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "deny");
+        let (_, stdout, _, timing) = route_claude_hook(&db, &make_ctx(), HOOK_PRE, &mut payload);
+        assert_ne!(timing.result, Some("unknown_subagent_actor"));
+        assert!(!stdout.contains("\"deny\""), "unexpected deny: {stdout}");
+
+        let name = db
+            .get_instance_by_agent_id("resumed-after-stop")
+            .unwrap()
+            .expect("PreToolUse must reattach the rowless child");
+        let row = db.get_instance_full(&name).unwrap().unwrap();
+        assert_eq!(row.parent_name.as_deref(), Some("nova"));
+    }
+
+    #[test]
+    #[serial]
+    fn test_rowless_child_posttooluse_does_not_reattach() {
+        crate::config::Config::init();
+        let (_dir, _guard, db) = make_isolated_test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO instances (name, session_id, tool, status, status_time, created_at)
+                 VALUES ('nova', 'sess-1', 'claude', 'active', 0, 0)",
+                [],
+            )
+            .unwrap();
+        bind_validated_session(&db, "sess-1", "nova");
+
+        let raw = serde_json::json!({
+            "session_id": "sess-1",
+            "agent_id": "already-stopped",
+            "tool_name": "Bash",
+            "tool_input": {"command": "true"},
+        });
+        let mut payload = HookPayload::from_claude(raw);
+        let (_, _, _, timing) = route_claude_hook(&db, &make_ctx(), HOOK_POST, &mut payload);
+        assert_eq!(timing.result, Some("unknown_subagent_actor"));
+        assert!(
+            db.get_instance_by_agent_id("already-stopped")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
